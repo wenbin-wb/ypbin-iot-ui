@@ -678,7 +678,7 @@ onUnmounted(() => {
                 :disabled-reason="ruleBatchDisabledReason"
                 :selected-count="selectedRuleIds.length"
                 :toggle-pending="ruleTogglePending"
-                @create="RuleDrawerApi.setData({}).open()"
+                @create="RuleDrawerApi.setData(null).open()"
                 @toggle="onBatchToggleRule"
               />
             </template>

@@ -79,10 +79,10 @@ jobs:
           fi
           echo "未发现生产 env 中的空值/占位符 store 加密密钥（实际值由部署环境注入）"
 
-      # ⚠️ IoT 文案键必须带 page. 前缀：实测过一次「键少了 page. 前缀」导致
-      # IoT 页面 95 处文案渲染成原始 key（CI 全绿也发现不了）。此步骤补上该盲区。
-      - name: IoT i18n 键存在性校验
-        run: node scripts/check-iot-i18n-keys.mjs
+      # ⚠️ 文案键缺失会直接把原始 key 渲染到页面（CI 全绿也发现不了）。
+      # 范围覆盖全部 views/api 的 zh-CN 与 en-US；同一脚本还拦住已知会出错的弹层 API。
+      - name: UI 约定门禁（i18n 键 + 废弃弹层 API）
+        run: pnpm run check:ui-conventions
 
       # 🔴 键存在 ≠ 值能编译。2026-09-27 线上「在线调试」页签内容区全白，根因就是文案里的
       # 字面 `{`/`}` 让 vue-i18n 在渲染期抛 SyntaxError——而键存在性校验、typecheck、构建全绿。
