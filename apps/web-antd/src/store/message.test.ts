@@ -21,42 +21,53 @@ vi.mock('@vben/stores', () => ({
 }));
 vi.mock('#/api/system/message', () => api);
 
-/**
- * 最小 EventSource 替身（happy-dom 不提供）。
- *
- * 只实现消息中心用到的部分：`addEventListener` / `close` / dispatch。
- */
-class FakeEventSource extends EventTarget {
-  static instances: FakeEventSource[] = [];
-  closed = false;
-  url: string;
-  constructor(url: string) {
-    super();
-    this.url = url;
-    FakeEventSource.instances.push(this);
-  }
-  close(): void {
-    this.closed = true;
-  }
+const encoder = new TextEncoder();
+
+/** 用 chunk 列表造一个「读完即结束」的响应桩，避免依赖 happy-dom 的 ReadableStream。 */
+function responseFromChunks(chunks: string[]): Response {
+  let index = 0;
+  const reader = {
+    read: async () => {
+      if (index >= chunks.length) {
+        return { done: true as const, value: undefined };
+      }
+      const value = encoder.encode(chunks[index] ?? '');
+      index += 1;
+      return { done: false as const, value };
+    },
+    releaseLock: () => {},
+  };
+  return {
+    body: { getReader: () => reader },
+    ok: true,
+    status: 200,
+  } as unknown as Response;
 }
 
-/**
- * 取第 n 个替身实例（不存在直接失败，替代非空断言 —— 本仓 lint 禁止 `!`）。
- *
- * @param index 序号
- * @returns 替身实例
- */
-function sourceAt(index: number): FakeEventSource {
-  const source = FakeEventSource.instances[index];
-  if (!source) {
-    throw new Error(`第 ${index} 个 EventSource 替身不存在`);
+/** 一个在 abort 时 reject 的挂起 fetch：用于模拟长连接存活与主动关闭。 */
+function pendingFetch() {
+  return vi.fn((_input: unknown, init?: RequestInit) => {
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        reject(new DOMException('Aborted', 'AbortError'));
+      });
+    });
+  });
+}
+
+async function flushAsync() {
+  for (let i = 0; i < 5; i += 1) {
+    await Promise.resolve();
   }
-  return source;
 }
 
 describe('message store', () => {
   afterEach(() => {
+    vi.clearAllTimers();
     vi.clearAllMocks();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('retries ticket acquisition failure until it connects', async () => {
@@ -66,10 +77,13 @@ describe('message store', () => {
     api.getSseTicket
       .mockRejectedValueOnce(new Error('ticket failed'))
       .mockResolvedValueOnce({ ticket: 'new-ticket' });
+    const fetchMock = pendingFetch();
+    vi.stubGlobal('fetch', fetchMock);
 
     await store.startSse();
     await vi.advanceTimersByTimeAsync(1000);
     expect(api.getSseTicket).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     store.closeSse();
     vi.useRealTimers();
   });
@@ -113,20 +127,22 @@ describe('message store', () => {
   });
 });
 
-describe('message store：SSE 主动关闭不产生错误日志', () => {
+describe('message store：SSE 生命周期', () => {
   afterEach(() => {
+    vi.clearAllTimers();
+    vi.clearAllMocks();
     vi.restoreAllMocks();
-    FakeEventSource.instances = [];
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
 
-  it('★ 主动 closeSse 后触发的 error 事件：不打印 error、不排重连', async () => {
+  it('★ 主动 closeSse 后不打印 error、不排重连', async () => {
     vi.useFakeTimers();
-    vi.stubGlobal('EventSource', FakeEventSource);
     setActivePinia(createPinia());
     const store = useMessageStore();
     api.getSseTicket.mockResolvedValue({ ticket: 't1' });
+    const fetchMock = pendingFetch();
+    vi.stubGlobal('fetch', fetchMock);
     const errorSpy = vi
       .spyOn(console, 'error')
       .mockImplementation(() => undefined);
@@ -135,36 +151,52 @@ describe('message store：SSE 主动关闭不产生错误日志', () => {
       .mockImplementation(() => undefined);
 
     await store.startSse();
-    const source = sourceAt(0);
-    // 主动关闭（典型场景：页面切换/登出），随后浏览器派发 error
+    await flushAsync();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     store.closeSse();
-    source.dispatchEvent(new Event('error'));
     await vi.advanceTimersByTimeAsync(30_000);
 
     expect(errorSpy).not.toHaveBeenCalled();
-    // 不应因为「主动关闭」触发重连的告警
     expect(warnSpy).not.toHaveBeenCalled();
-    expect(FakeEventSource.instances).toHaveLength(1);
     expect(api.getSseTicket).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('★ 正常断线（未主动关闭）：打印 warn 并按退避重连', async () => {
+  it('★ 正常断线后按退避重连，并携带 Last-Event-ID 断线补推游标', async () => {
     vi.useFakeTimers();
-    vi.stubGlobal('EventSource', FakeEventSource);
     setActivePinia(createPinia());
     const store = useMessageStore();
-    api.getSseTicket.mockResolvedValue({ ticket: 't1' });
+    api.getSseTicket
+      .mockResolvedValueOnce({ ticket: 't1' })
+      .mockResolvedValueOnce({ ticket: 't2' });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        responseFromChunks(['id: 7\nevent: ignored\ndata: 1\n\n']),
+      )
+      .mockReturnValueOnce(
+        new Promise<Response>((_resolve, reject) => {
+          setTimeout(
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            30_000,
+          );
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
     const warnSpy = vi
       .spyOn(console, 'warn')
       .mockImplementation(() => undefined);
 
     await store.startSse();
-    const source = sourceAt(0);
-    source.dispatchEvent(new Event('error'));
-    expect(warnSpy).toHaveBeenCalledTimes(1);
+    await flushAsync();
+    await vi.advanceTimersByTimeAsync(1000);
 
-    await vi.advanceTimersByTimeAsync(3000);
-    expect(FakeEventSource.instances.length).toBeGreaterThan(1);
+    expect(api.getSseTicket).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(
+      (fetchMock.mock.calls[1]?.[1] as RequestInit | undefined)?.headers,
+    ).toEqual(expect.objectContaining({ 'Last-Event-ID': '7' }));
+    expect(warnSpy).toHaveBeenCalled();
     store.closeSse();
   });
 });

@@ -100,8 +100,7 @@ internal/tailwind-config/src/theme.css
 packages/effects/access/src/accessible.ts
 # ---- commitlint 允许 `iot` scope（上游 vben 没有 IoT 前端，不强推给它）----
 internal/lint-configs/commitlint-config/index.mjs
-# ---- 测试对大写 table 的断言补充（本仓先有边界用例，等上游采纳后删除）----
-apps/web-antd/src/store/message.test.ts
+# ---- 标签页测试补充（本仓先有边界用例，等上游采纳后删除）----
 packages/stores/src/modules/tabbar.test.ts
 # ---- 纯注释差异已清零（2026-11-22：common.ts 与 accessible.test.ts 直接取上游版，故从清单移除）----
 <!-- /fork-sync:keep -->
