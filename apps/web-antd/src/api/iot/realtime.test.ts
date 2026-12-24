@@ -564,4 +564,41 @@ describe('客户端 IotRealtimeClient：重连 / 派发 / dispose', () => {
     expect(heartbeatError.reason).toBe('heartbeat-timeout');
     client.dispose();
   });
+
+  it('★ 重连时把最近一次事件 id 作为 Last-Event-ID 回传', async () => {
+    vi.useFakeTimers();
+    const onEvent = vi.fn();
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(
+        responseFromChunks([
+          'id: 42\nevent: latest\ndata: {"deviceId":1,"propertyId":"temp"}\n\n',
+        ]),
+      )
+      .mockResolvedValueOnce(controllableResponse().response);
+    const client = new IotRealtimeClient({
+      backoff: { baseMs: 1000, jitter: 0, maxMs: 8000 },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      onEvent,
+      url: 'http://localhost/api/iot/realtime/stream',
+    });
+
+    client.connect();
+    await flushAsync();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onEvent).toHaveBeenCalledWith('latest', {
+      deviceId: 1,
+      propertyId: 'temp',
+    });
+    await flushAsync();
+    await vi.advanceTimersByTimeAsync(1000);
+    await flushAsync();
+
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    const secondInit = fetchImpl.mock.calls[1]?.[1] as RequestInit | undefined;
+    expect(secondInit?.headers).toEqual(
+      expect.objectContaining({ 'Last-Event-ID': '42' }),
+    );
+    client.dispose();
+  });
 });

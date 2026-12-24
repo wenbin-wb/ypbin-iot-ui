@@ -498,6 +498,9 @@ export class IotRealtimeClient {
   /** 最后一次收到任意字节（含心跳注释）的时刻；看门狗据此判定半开连接。 */
   private lastActivityAt = 0;
 
+  /** 服务端最近一次发出的事件 ID；重连时作为 Last-Event-ID 回传，供 starter 补推积压事件。 */
+  private lastEventId?: string;
+
   private readonly options: IotRealtimeClientOptions;
 
   private reconnectAttempt = 0;
@@ -554,6 +557,9 @@ export class IotRealtimeClient {
     if (accessStore.accessToken) {
       headers.Authorization = `Bearer ${accessStore.accessToken}`;
     }
+    if (this.lastEventId) {
+      headers['Last-Event-ID'] = this.lastEventId;
+    }
     return headers;
   }
 
@@ -565,6 +571,9 @@ export class IotRealtimeClient {
   }
 
   private handleFrame(frame: SseFrame): void {
+    if (frame.id !== undefined) {
+      this.lastEventId = frame.id;
+    }
     const event = frame.event;
     if (!event || !isIotRealtimeEventName(event)) {
       // 未知事件名不静默：warn 一次，方便后端新增事件时排障；但不断流。
